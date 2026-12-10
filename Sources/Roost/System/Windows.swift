@@ -17,8 +17,13 @@ struct LiveWindow {
 final class WindowCatalog {
     private var elementCache: [UInt32: AXUIElement] = [:]
     private var titleCache: [UInt32: String] = [:]
-    /// Windows we've seen through AX that aren't regular document windows (palettes, popovers...).
-    private var nonStandard: Set<UInt32> = []
+    /// What Accessibility has told us about each window: true for a regular document window
+    /// (AXStandardWindow), false for popups, sheets, palettes etc. Missing means unknown, which is
+    /// common for windows on other Spaces that we couldn't reach in time. Unknown is *not* the
+    /// same as non-standard: such windows are still saved, and checked again before moving them.
+    private var isStandard: [UInt32: Bool] = [:]
+    /// How often we failed to reach a window, to avoid re-probing it on every snapshot.
+    private var unreachableAttempts: [UInt32: Int] = [:]
 
     /// Cheap: WindowServer only, no Accessibility round trips. Safe to call right before a
     /// display reconfiguration.
@@ -37,7 +42,7 @@ final class WindowCatalog {
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   frame.width >= 60, frame.height >= 40,
-                  !nonStandard.contains(id)
+                  isStandard[id] != false
             else { continue }
             if let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha < 0.01 { continue }
 
@@ -62,25 +67,45 @@ final class WindowCatalog {
 
     func cachedTitle(_ id: UInt32) -> String? { titleCache[id] }
 
-    /// Refreshes titles and the standard/non-standard classification using each app's
-    /// visible window list. Only touches AX, never moves anything.
+    /// True for windows Accessibility has identified as popups, palettes and the like.
+    func isKnownNonStandard(_ id: UInt32) -> Bool { isStandard[id] == false }
+
+    private func classify(_ id: UInt32, _ element: AXUIElement) {
+        elementCache[id] = element
+        if let title = element.title, !title.isEmpty { titleCache[id] = title }
+        isStandard[id] = element.isStandardWindow
+        unreachableAttempts[id] = nil
+    }
+
+    /// Refreshes titles and the standard/non-standard classification. Windows on the current
+    /// Space come from each app's window list; the rest are looked up across Spaces (with a
+    /// time budget, so some may stay unknown). Never moves anything.
     func refreshMetadata(for windows: [LiveWindow]) {
         guard AXIsProcessTrusted() else { return }
         let liveIDs = Set(windows.map(\.id))
         elementCache = elementCache.filter { liveIDs.contains($0.key) }
         titleCache = titleCache.filter { liveIDs.contains($0.key) }
+        isStandard = isStandard.filter { liveIDs.contains($0.key) }
+        unreachableAttempts = unreachableAttempts.filter { liveIDs.contains($0.key) }
 
         for pid in Set(windows.map(\.pid)) {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.5)
             for element in app.elements("AXWindows") {
                 guard let id = AXPrivate.windowID(of: element), liveIDs.contains(id) else { continue }
-                elementCache[id] = element
-                if let title = element.title, !title.isEmpty { titleCache[id] = title }
-                if element.role == "AXWindow", let subrole = element.subrole,
-                   subrole != "AXStandardWindow", subrole != "AXUnknown" {
-                    nonStandard.insert(id)
-                }
+                classify(id, element)
+            }
+        }
+
+        // Don't keep probing windows we've failed to reach twice (e.g. Chrome's find bar).
+        let unknown = windows.filter { isStandard[$0.id] == nil && unreachableAttempts[$0.id, default: 0] < 2 }
+        guard !unknown.isEmpty else { return }
+        let found = elements(for: unknown)
+        for window in unknown {
+            if let element = found[window.id] {
+                classify(window.id, element)
+            } else {
+                unreachableAttempts[window.id, default: 0] += 1
             }
         }
     }
